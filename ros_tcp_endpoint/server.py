@@ -27,6 +27,7 @@ from rclpy.parameter import Parameter
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.serialization import deserialize_message
 
+from .pointcloud_diagnostics import CONTROL_TOPIC, PointCloudDiagnostics
 from .tcp_sender import UnityTcpSender
 from .client import ClientThread
 from .subscriber import RosSubscriber
@@ -67,6 +68,7 @@ class TcpServer(Node):
         else:
             self.tcp_port = self.get_parameter("ROS_TCP_PORT").get_parameter_value().integer_value
 
+        self.pointcloud_diagnostics = PointCloudDiagnostics(self)
         self.unity_tcp_sender = UnityTcpSender(self)
 
         self.node_name = node_name
@@ -240,6 +242,8 @@ class SysCommands:
         self.tcp_server.loginfo("RegisterSubscriber({}, {}) OK".format(topic, message_class))
 
     def publish(self, topic, message_name, queue_size=10, latch=False):
+        if topic == CONTROL_TOPIC and message_name == "std_msgs/String":
+            return  # The connection handles this control message locally.
         if topic == "":
             self.tcp_server.send_unity_error(
                 "Can't publish to a blank topic name! SysCommand.publish({}, {})".format(

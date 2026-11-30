@@ -21,6 +21,9 @@ import json
 from rclpy.serialization import deserialize_message
 from rclpy.serialization import serialize_message
 
+from std_msgs.msg import String
+
+from .pointcloud_diagnostics import CONTROL_TOPIC
 from .exceptions import TopicOrServiceNameDoesNotExistError
 
 
@@ -119,16 +122,16 @@ class ClientThread(threading.Thread):
         Returns:
             serialized destination and message as a list of bytes
         """
+        return ClientThread.frame_message(destination, serialize_message(message))
+
+    @staticmethod
+    def frame_message(destination, payload):
         dest_bytes = destination.encode("utf-8")
         length = len(dest_bytes)
         dest_info = struct.pack("<I%ss" % length, length, dest_bytes)
 
-        serial_response = serialize_message(message)
-
-        msg_length = struct.pack("<I", len(serial_response))
-        serialized_message = dest_info + msg_length + serial_response
-
-        return serialized_message
+        msg_length = struct.pack("<I", len(payload))
+        return dest_info + msg_length + payload
 
     @staticmethod
     def serialize_command(command, params):
@@ -171,6 +174,19 @@ class ClientThread(threading.Thread):
 
         self.tcp_server.unity_tcp_sender.send_ros_service_response(srv_id, destination, response)
 
+    def configure_pointcloud_diagnostics(self, connection, data):
+        try:
+            control = json.loads(deserialize_message(data, String).data)
+            enabled = control["enabled"]
+            topic = control["topic"]
+            diagnostics_topic = control["diagnostics_topic"]
+            if (not isinstance(enabled, bool) or not isinstance(topic, str) or not topic
+                    or not isinstance(diagnostics_topic, str) or not diagnostics_topic.startswith("/")):
+                raise ValueError("invalid diagnostics control fields")
+            self.tcp_server.unity_tcp_sender.configure_diagnostics(connection, topic, diagnostics_topic, enabled)
+        except Exception as error:
+            self.tcp_server.logwarn("Invalid point cloud diagnostics control: {}".format(error))
+
     def run(self):
         """
         Receive a message from Unity and determine where to send it based on the publishers table
@@ -211,6 +227,8 @@ class ClientThread(threading.Thread):
                 elif destination.startswith("__"):
                     # handle a system command, such as registering new topics
                     self.tcp_server.handle_syscommand(destination, data)
+                elif destination == CONTROL_TOPIC:
+                    self.configure_pointcloud_diagnostics(halt_event, data)
                 elif destination in self.tcp_server.publishers_table:
                     ros_communicator = self.tcp_server.publishers_table[destination]
                     ros_communicator.send(data)
@@ -224,5 +242,6 @@ class ClientThread(threading.Thread):
             self.tcp_server.logerr("Exception: {}".format(e))
         finally:
             halt_event.set()
+            self.tcp_server.unity_tcp_sender.disconnect_diagnostics(halt_event)
             self.conn.close()
             self.tcp_server.loginfo("Disconnected from {}".format(self.incoming_ip))

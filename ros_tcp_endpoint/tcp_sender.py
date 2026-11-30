@@ -21,6 +21,7 @@ import json
 from rclpy.node import Node
 from rclpy.serialization import deserialize_message
 from rclpy.serialization import serialize_message
+from sensor_msgs.msg import PointCloud2
 
 from .client import ClientThread
 from .thread_pauser import ThreadPauser
@@ -48,6 +49,7 @@ class UnityTcpSender:
 
         # Each sender thread has its own queue: this is always the queue for the currently active thread.
         self.queue = None
+        self.connection = None
         self.queue_lock = threading.Lock()
 
         # variables needed for matching up unity service requests with responses
@@ -85,9 +87,31 @@ class UnityTcpSender:
             self.queue.put(b"".join([serialized_header, serialized_message]))
 
     def send_unity_message(self, topic, message):
-        if self.queue is not None:
-            serialized_message = ClientThread.serialize_message(topic, message)
-            self.queue.put(serialized_message)
+        with self.queue_lock:
+            queue, connection = self.queue, self.connection
+        if queue is None:
+            return
+
+        diagnostics = self.tcp_server.pointcloud_diagnostics
+        selection = diagnostics.selected(connection, topic)
+        if selection is None or not isinstance(message, PointCloud2):
+            queue.put(ClientThread.serialize_message(topic, message))
+            return
+
+        started = time.perf_counter_ns()
+        payload = serialize_message(message)
+        serialized = time.perf_counter_ns()
+        frame = ClientThread.frame_message(topic, payload)
+        queued = time.perf_counter_ns()
+        queue.put((frame, selection, serialized - started, queued - serialized, queued, len(payload)))
+
+    def configure_diagnostics(self, connection, topic, diagnostics_topic, enabled):
+        with self.queue_lock:
+            if self.connection is connection and not connection.is_set():
+                self.tcp_server.pointcloud_diagnostics.configure(connection, topic, diagnostics_topic, enabled)
+
+    def disconnect_diagnostics(self, connection):
+        self.tcp_server.pointcloud_diagnostics.disconnect(connection)
 
     def send_unity_service_request(self, topic, service_class, request):
         if self.queue is None:
@@ -156,8 +180,18 @@ class UnityTcpSender:
             self.queue.put(serialized_bytes)
 
     def start_sender(self, conn, halt_event):
+        queue = Queue()
+        # Put the handshake first so concurrent ROS callbacks cannot precede it.
+        handshake = SysCommand_Handshake(SysCommand_Handshake_Metadata())
+        queue.put(ClientThread.serialize_command("__handshake", handshake))
+        with self.queue_lock:
+            if self.connection is not None:
+                self.disconnect_diagnostics(self.connection)
+            self.connection = halt_event
+            self.queue = queue
+
         sender_thread = threading.Thread(
-            target=self.sender_loop, args=(conn, self.sender_id, halt_event)
+            target=self.sender_loop, args=(conn, halt_event, queue)
         )
         self.sender_id += 1
 
@@ -165,18 +199,8 @@ class UnityTcpSender:
         sender_thread.daemon = True
         sender_thread.start()
 
-    def sender_loop(self, conn, tid, halt_event):
-        s = None
-        local_queue = Queue()
-
-        # send a handshake message to confirm the connection and version number
-        handshake_metadata = SysCommand_Handshake_Metadata()
-        handshake = SysCommand_Handshake(handshake_metadata)
-        local_queue.put(ClientThread.serialize_command("__handshake", handshake))
-
-        with self.queue_lock:
-            self.queue = local_queue
-
+    def sender_loop(self, conn, halt_event, local_queue):
+        diagnostics = self.tcp_server.pointcloud_diagnostics
         try:
             while not halt_event.is_set():
                 try:
@@ -189,7 +213,16 @@ class UnityTcpSender:
                 # print("Sender {} sending an item".format(tid))
 
                 try:
-                    conn.sendall(item)
+                    if isinstance(item, bytes):
+                        conn.sendall(item)
+                        continue
+                    frame, selection, serialization, framing, queued, payload_bytes = item
+                    writing = time.perf_counter_ns()
+                    conn.sendall(frame)
+                    written = time.perf_counter_ns()
+                    diagnostics.record(
+                        selection, (serialization, framing, writing - queued, written - writing), payload_bytes
+                    )
                 except Exception as e:
                     self.tcp_server.logerr("Exception {}".format(e))
                     break
@@ -197,7 +230,9 @@ class UnityTcpSender:
             halt_event.set()
             with self.queue_lock:
                 if self.queue is local_queue:
+                    self.disconnect_diagnostics(halt_event)
                     self.queue = None
+                    self.connection = None
 
     def parse_message_name(self, name):
         try:
