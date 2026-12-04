@@ -178,12 +178,15 @@ class ClientThread(threading.Thread):
         try:
             control = json.loads(deserialize_message(data, String).data)
             enabled = control["enabled"]
-            topic = control["topic"]
+            topics = control["topics"] if "topics" in control else [control["topic"]]
             diagnostics_topic = control["diagnostics_topic"]
-            if (not isinstance(enabled, bool) or not isinstance(topic, str) or not topic
+            if (not isinstance(enabled, bool) or not isinstance(topics, list) or not topics
+                    or any(not isinstance(topic, str) or not topic.strip() for topic in topics)
                     or not isinstance(diagnostics_topic, str) or not diagnostics_topic.startswith("/")):
                 raise ValueError("invalid diagnostics control fields")
-            self.tcp_server.unity_tcp_sender.configure_diagnostics(connection, topic, diagnostics_topic, enabled)
+            self.tcp_server.unity_tcp_sender.configure_diagnostics(
+                connection, topics, diagnostics_topic, enabled
+            )
         except Exception as error:
             self.tcp_server.logwarn("Invalid point cloud diagnostics control: {}".format(error))
 

@@ -26,6 +26,17 @@ from sensor_msgs.msg import PointCloud2
 from .client import ClientThread
 from .thread_pauser import ThreadPauser
 
+try:
+    from point_cloud_interfaces.msg import CompressedPointCloud2
+except ImportError:
+    # Raw forwarding also works without the optional compressed message package.
+    print("Unable to subscribe to compressed point cloud messages, will only "
+          "listen for uncompressed messages!")
+    POINT_CLOUD_TYPES = (PointCloud2,)
+else:
+    POINT_CLOUD_TYPES = (PointCloud2, CompressedPointCloud2)
+
+
 # queue module was renamed between python 2 and 3
 try:
     from queue import Queue
@@ -94,7 +105,7 @@ class UnityTcpSender:
 
         diagnostics = self.tcp_server.pointcloud_diagnostics
         selection = diagnostics.selected(connection, topic)
-        if selection is None or not isinstance(message, PointCloud2):
+        if selection is None or not isinstance(message, POINT_CLOUD_TYPES):
             queue.put(ClientThread.serialize_message(topic, message))
             return
 
@@ -103,12 +114,14 @@ class UnityTcpSender:
         serialized = time.perf_counter_ns()
         frame = ClientThread.frame_message(topic, payload)
         queued = time.perf_counter_ns()
-        queue.put((frame, selection, serialized - started, queued - serialized, queued, len(payload)))
+        queue.put((frame, selection, topic, serialized - started, queued - serialized, queued, len(payload)))
 
-    def configure_diagnostics(self, connection, topic, diagnostics_topic, enabled):
+    def configure_diagnostics(self, connection, topics, diagnostics_topic, enabled):
         with self.queue_lock:
             if self.connection is connection and not connection.is_set():
-                self.tcp_server.pointcloud_diagnostics.configure(connection, topic, diagnostics_topic, enabled)
+                self.tcp_server.pointcloud_diagnostics.configure(
+                    connection, topics, diagnostics_topic, enabled
+                )
 
     def disconnect_diagnostics(self, connection):
         self.tcp_server.pointcloud_diagnostics.disconnect(connection)
@@ -216,12 +229,13 @@ class UnityTcpSender:
                     if isinstance(item, bytes):
                         conn.sendall(item)
                         continue
-                    frame, selection, serialization, framing, queued, payload_bytes = item
+                    frame, selection, topic, serialization, framing, queued, payload_bytes = item
                     writing = time.perf_counter_ns()
                     conn.sendall(frame)
                     written = time.perf_counter_ns()
                     diagnostics.record(
-                        selection, (serialization, framing, writing - queued, written - writing), payload_bytes
+                        selection, topic,
+                        (serialization, framing, writing - queued, written - writing), payload_bytes
                     )
                 except Exception as e:
                     self.tcp_server.logerr("Exception {}".format(e))

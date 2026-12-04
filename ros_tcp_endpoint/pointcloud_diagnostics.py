@@ -1,4 +1,4 @@
-"""Opt-in timing of ROS PointCloud2 forwarding to the active Unity connection."""
+"""Opt-in timing of raw and compressed ROS point clouds forwarded to Unity."""
 from collections import deque
 from threading import Lock
 
@@ -30,7 +30,7 @@ class PointCloudDiagnostics:
             self.event_type = DiagnosticEvent
             self.metric_type = DiagnosticMetric
 
-    def configure(self, connection, topic, diagnostics_topic, enabled):
+    def configure(self, connection, topics, diagnostics_topic, enabled):
         if not enabled:
             self.disconnect(connection)
             return
@@ -41,8 +41,9 @@ class PointCloudDiagnostics:
                 self.warned = True
             return
 
+        selection = (connection, frozenset(topics), diagnostics_topic)
         with self.lock:
-            if self.selection == (connection, topic, diagnostics_topic):
+            if self.selection == selection:
                 return
             if self.publisher is None or self.publisher.topic_name != diagnostics_topic:
                 previous = self.publisher
@@ -51,7 +52,7 @@ class PointCloudDiagnostics:
                     self.node.destroy_publisher(previous)
             self.dropped += len(self.pending)
             self.pending.clear()
-            self.selection = (connection, topic, diagnostics_topic)
+            self.selection = selection
             if self.timer is None:
                 self.timer = self.node.create_timer(0.02, self.publish_pending)
             else:
@@ -68,23 +69,23 @@ class PointCloudDiagnostics:
 
     def selected(self, connection, topic):
         selection = self.selection
-        if selection is not None and selection[0] is connection and selection[1] == topic:
+        if selection is not None and selection[0] is connection and topic in selection[1]:
             return selection
         return None
 
-    def record(self, selection, durations, payload_bytes):
+    def record(self, selection, topic, durations, payload_bytes):
         with self.lock:
             if self.selection is not selection:
                 return
             if len(self.pending) == 256:
                 self.dropped += 1
                 return
-            self.pending.append((durations, payload_bytes))
+            self.pending.append((topic, durations, payload_bytes))
 
     def publish_pending(self):
         with self.lock:
             for _ in range(min(16, len(self.pending))):
-                durations, payload_bytes = self.pending.popleft()
+                topic, durations, payload_bytes = self.pending.popleft()
                 metrics = [
                     self.metric_type(name=name, value=duration / 1000.0, unit="us")
                     for name, duration in zip(METRICS, durations)
@@ -98,7 +99,7 @@ class PointCloudDiagnostics:
                     component="pointcloud_forwarder",
                     category="endpoint.pointcloud",
                     subject_type="topic",
-                    subject_id=self.selection[1],
+                    subject_id=topic,
                     message="cloud_forwarded",
                     diagnostics_events_dropped_total=self.dropped,
                     metrics=metrics,
